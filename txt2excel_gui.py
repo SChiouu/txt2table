@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
 from tkinter import (
     BOTH,
@@ -35,7 +36,7 @@ from tkinter import (
 from tkinter import simpledialog
 from tkinter import ttk
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -63,6 +64,7 @@ FORMULAS_PATH = PROJECT_DIR / "saved_formulas.json"
 CONFIG_PATH = PROJECT_DIR / "txt2excel_config.json"
 LOGO_ICON_PATH = PROJECT_DIR / "assets" / "txt2excel_icon.png"
 LOGO_ICO_PATH = PROJECT_DIR / "assets" / "txt2excel.ico"
+DEFAULT_FILE_DIR = Path("D:/")
 
 BG = "#f5f5f7"
 PANEL = "#ffffff"
@@ -158,6 +160,30 @@ def safe_sheet_value(value: str):
     return number
 
 
+def safe_excel_value(value):
+    if value is None:
+        return ""
+    return value
+
+
+def value_as_optional_float(value) -> float | None:
+    if value in ("", None):
+        return None
+    if isinstance(value, datetime):
+        return float(value.toordinal())
+    if isinstance(value, date):
+        return float(value.toordinal())
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def value_as_plot_float(value, fallback: float) -> float:
+    number = value_as_optional_float(value)
+    return fallback if number is None else number
+
+
 def load_saved_formulas() -> dict[str, str]:
     if not FORMULAS_PATH.exists():
         return {}
@@ -188,6 +214,21 @@ def load_config() -> dict[str, str]:
 
 def save_config(config: dict[str, str]) -> None:
     CONFIG_PATH.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def default_initial_dir(config_key: str = "") -> str:
+    config = load_config()
+    if config_key:
+        saved_dir = config.get(config_key, "")
+        if saved_dir and Path(saved_dir).exists():
+            return saved_dir
+    if DEFAULT_FILE_DIR.exists():
+        return str(DEFAULT_FILE_DIR)
+    return str(PROJECT_DIR)
+
+
+def is_d_drive_path(path: Path) -> bool:
+    return path.drive.upper() == "D:"
 
 
 def column_letter_to_index(letters: str) -> int:
@@ -478,6 +519,7 @@ class TxtToExcelApp:
         action_bar = ttk.Frame(workspace, style="Root.TFrame")
         action_bar.pack(side=BOTTOM, fill="x", pady=(14, 0))
         ttk.Button(action_bar, text="预览并导出", style="Accent.TButton", command=self.export_excel).pack(side=RIGHT)
+        ttk.Button(action_bar, text="Excel 绘图", style="Orange.TButton", command=self.open_excel_plot_file).pack(side=RIGHT, padx=(0, 8))
 
         split = ttk.Frame(workspace, style="Root.TFrame")
         split.pack(fill=BOTH, expand=True)
@@ -651,8 +693,12 @@ class TxtToExcelApp:
         paths = filedialog.askopenfilenames(
             title="选择 txt 数据文件",
             filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+            initialdir=default_initial_dir("last_input_dir"),
         )
         if paths:
+            config = load_config()
+            config["last_input_dir"] = str(Path(paths[0]).parent)
+            save_config(config)
             self.add_paths([Path(path) for path in paths])
 
     def add_paths(self, paths: list[Path]) -> None:
@@ -1529,11 +1575,16 @@ class TxtToExcelApp:
                 defaultextension=".xlsx",
                 filetypes=[("Excel workbook", "*.xlsx")],
                 initialfile=initial_name,
+                initialdir=default_initial_dir("last_excel_dir"),
             )
             if not output_path:
                 return
+            output_file = Path(output_path)
+            if not is_d_drive_path(output_file):
+                messagebox.showwarning("请选择 D 盘", "导出的 Excel 文件需要保存到 D 盘。", parent=preview_window)
+                return
             try:
-                self.write_workbook(Path(output_path), ordered_columns)
+                self.write_workbook(output_file, ordered_columns)
             except OSError as exc:
                 hint = ""
                 if isinstance(exc, PermissionError):
@@ -1544,10 +1595,11 @@ class TxtToExcelApp:
                 messagebox.showerror("导出失败", f"{type(exc).__name__}: {exc}", parent=preview_window)
                 return
             config["last_excel_name"] = Path(output_path).name
+            config["last_excel_dir"] = str(output_file.parent)
             save_config(config)
             self.status.set(f"已导出：{output_path}")
             messagebox.showinfo("导出完成", f"已生成 Excel 文件：\n{output_path}", parent=preview_window)
-            excel_name.set(Path(output_path).name)
+            excel_name.set(output_file.name)
 
         order_list.bind("<<ListboxSelect>>", on_order_select)
         order_list.bind("<Button-1>", on_order_press)
@@ -1581,6 +1633,239 @@ class TxtToExcelApp:
         refresh_all(0)
         preview_window.grab_set()
         preview_window.focus_set()
+
+    def open_excel_plot_file(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择 Excel 文件",
+            filetypes=[("Excel workbook", "*.xlsx *.xlsm"), ("All files", "*.*")],
+            initialdir=default_initial_dir("last_excel_plot_dir"),
+        )
+        if path:
+            config = load_config()
+            config["last_excel_plot_dir"] = str(Path(path).parent)
+            save_config(config)
+            self.open_excel_plot_window(Path(path))
+
+    def _read_excel_sheet(self, path: Path, sheet_name: str) -> tuple[list[str], list[list[object]]]:
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        try:
+            sheet = workbook[sheet_name]
+            raw_rows = [list(row) for row in sheet.iter_rows(values_only=True)]
+        finally:
+            workbook.close()
+
+        raw_rows = [row for row in raw_rows if any(value not in ("", None) for value in row)]
+        if not raw_rows:
+            return [], []
+
+        max_cols = max(len(row) for row in raw_rows)
+        first_row = raw_rows[0] + [""] * (max_cols - len(raw_rows[0]))
+        headers: list[str] = []
+        seen: dict[str, int] = {}
+        for index, value in enumerate(first_row):
+            column_letter = get_column_letter(index + 1)
+            base_name = str(value).strip() if value not in ("", None) else column_letter
+            count = seen.get(base_name, 0) + 1
+            seen[base_name] = count
+            display_name = base_name if count == 1 else f"{base_name} ({column_letter})"
+            headers.append(display_name)
+
+        rows: list[list[object]] = []
+        for raw_row in raw_rows[1:]:
+            row = list(raw_row) + [""] * (max_cols - len(raw_row))
+            rows.append([safe_excel_value(value) for value in row[:max_cols]])
+        return headers, rows
+
+    def open_excel_plot_window(self, path: Path) -> None:
+        try:
+            workbook = load_workbook(path, read_only=True, data_only=True)
+            sheet_names = workbook.sheetnames
+            workbook.close()
+        except Exception as exc:
+            messagebox.showerror("读取失败", f"{path}\n\n{exc}")
+            return
+        if not sheet_names:
+            messagebox.showwarning("没有工作表", "这个 Excel 文件里没有可读取的工作表。")
+            return
+
+        plot_window = Toplevel(self.root)
+        plot_window.title("Excel 绘图")
+        plot_window.geometry("1120x720")
+        plot_window.minsize(900, 600)
+        plot_window.configure(bg=BG)
+        try:
+            if LOGO_ICO_PATH.exists():
+                plot_window.iconbitmap(str(LOGO_ICO_PATH))
+            if self.logo_icon_image is not None:
+                plot_window.iconphoto(False, self.logo_icon_image)
+        except TclError:
+            pass
+
+        headers: list[str] = []
+        rows: list[list[object]] = []
+        column_names: list[str] = []
+        sheet_name = StringVar(value=sheet_names[0])
+        x_name = StringVar()
+
+        shell = ttk.Frame(plot_window, style="Root.TFrame", padding=14)
+        shell.pack(fill=BOTH, expand=True)
+
+        controls = RoundedPanel(shell, fill="#f3f6fb", bg=BG, radius=18, padding=12, width=280)
+        controls.pack(side=LEFT, fill="y", padx=(0, 14))
+        controls.pack_propagate(False)
+        controls_body = controls.body
+
+        ttk.Label(controls_body, text=path.name, style="Subsection.TLabel").pack(anchor="w")
+        ttk.Label(controls_body, text="工作表", style="SubpanelMuted.TLabel").pack(anchor="w", pady=(12, 2))
+        sheet_combo = ttk.Combobox(controls_body, textvariable=sheet_name, values=sheet_names, state="readonly")
+        sheet_combo.pack(fill="x")
+
+        ttk.Label(controls_body, text="X 轴列", style="SubpanelMuted.TLabel").pack(anchor="w", pady=(12, 2))
+        x_combo = ttk.Combobox(controls_body, textvariable=x_name, values=[], state="readonly")
+        x_combo.pack(fill="x")
+
+        ttk.Label(controls_body, text="Y 轴列", style="SubpanelMuted.TLabel").pack(anchor="w", pady=(12, 2))
+        y_list = Listbox(
+            controls_body,
+            selectmode="extended",
+            exportselection=False,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            height=14,
+        )
+        y_list.pack(fill=BOTH, expand=True)
+        ttk.Button(controls_body, text="绘制", style="Orange.TButton", command=lambda: draw_plot()).pack(fill="x", pady=(12, 0))
+
+        right_area = ttk.Frame(shell, style="Root.TFrame")
+        right_area.pack(side=RIGHT, fill=BOTH, expand=True)
+
+        plot_panel = RoundedPanel(right_area, fill=PANEL, bg=BG, radius=18, padding=12)
+        plot_panel.pack(fill=BOTH, expand=True, pady=(0, 14))
+        plot_canvas = Canvas(plot_panel.body, bg=PANEL, highlightthickness=0)
+        plot_canvas.pack(fill=BOTH, expand=True)
+
+        preview_panel = RoundedPanel(right_area, fill="#f8fafc", bg=BG, radius=18, padding=12, height=145)
+        preview_panel.pack(fill="x")
+        preview_panel.pack_propagate(False)
+        ttk.Label(preview_panel.body, text="数据预览", style="Section.TLabel").pack(anchor="w")
+        preview = ttk.Treeview(preview_panel.body, show="headings", height=4)
+        preview.pack(fill=BOTH, expand=True, pady=(8, 0))
+
+        colors = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#f97316", "#0891b2", "#be123c", "#4f46e5"]
+
+        def load_current_sheet() -> None:
+            nonlocal headers, rows, column_names
+            try:
+                headers, rows = self._read_excel_sheet(path, sheet_name.get())
+            except Exception as exc:
+                messagebox.showerror("读取失败", f"{path}\n\n{exc}", parent=plot_window)
+                return
+            column_names = headers
+            x_combo.configure(values=column_names)
+            y_list.delete(0, END)
+            for name in column_names:
+                y_list.insert(END, name)
+            if column_names:
+                x_name.set(column_names[0])
+                if len(column_names) > 1:
+                    y_list.selection_set(1, END)
+            refresh_preview()
+            draw_plot()
+
+        def refresh_preview() -> None:
+            preview.delete(*preview.get_children())
+            preview["columns"] = [str(index) for index in range(len(headers))]
+            for index, name in enumerate(headers):
+                preview.heading(str(index), text=name)
+                preview.column(str(index), width=110, minwidth=70, stretch=True)
+            for row in rows[:4]:
+                values = ["" if value is None else str(value) for value in row[: len(headers)]]
+                preview.insert("", END, values=values)
+
+        def selected_x_index() -> int:
+            name = x_name.get()
+            return column_names.index(name) if name in column_names else 0
+
+        def draw_plot() -> None:
+            plot_canvas.delete("all")
+            width = max(plot_canvas.winfo_width(), 460)
+            height = max(plot_canvas.winfo_height(), 340)
+            if len(column_names) < 2 or not rows:
+                plot_canvas.create_text(width / 2, height / 2, text="请选择包含表头和数据的工作表", fill=MUTED)
+                return
+
+            x_index = selected_x_index()
+            y_indices = [index for index in y_list.curselection() if index != x_index]
+            if not y_indices:
+                plot_canvas.create_text(width / 2, height / 2, text="请选择至少一列 Y 轴数据", fill=MUTED)
+                return
+
+            x_values = [value_as_plot_float(row[x_index] if x_index < len(row) else "", row_index + 1) for row_index, row in enumerate(rows)]
+            y_series: list[tuple[str, list[tuple[float, float]]]] = []
+            for index in y_indices:
+                points: list[tuple[float, float]] = []
+                for row_index, row in enumerate(rows):
+                    y_value = value_as_optional_float(row[index] if index < len(row) else "")
+                    if y_value is not None:
+                        points.append((x_values[row_index], y_value))
+                if points:
+                    y_series.append((column_names[index], points))
+
+            if not y_series:
+                plot_canvas.create_text(width / 2, height / 2, text="选中的 Y 轴列没有可绘制的数值", fill=MUTED)
+                return
+
+            all_x = [x for _name, points in y_series for x, _y in points]
+            all_y = [y for _name, points in y_series for _x, y in points]
+            min_x, max_x = min(all_x), max(all_x)
+            min_y, max_y = min(all_y), max(all_y)
+            if min_x == max_x:
+                max_x = min_x + 1
+            if min_y == max_y:
+                max_y = min_y + 1
+
+            left, right, top, bottom = 70, 28, 28, 58
+            plot_w = width - left - right
+            plot_h = height - top - bottom
+
+            def px(x_value: float) -> float:
+                return left + (x_value - min_x) / (max_x - min_x) * plot_w
+
+            def py(y_value: float) -> float:
+                return top + plot_h - (y_value - min_y) / (max_y - min_y) * plot_h
+
+            plot_canvas.create_line(left, top, left, top + plot_h, fill="#9ca3af")
+            plot_canvas.create_line(left, top + plot_h, left + plot_w, top + plot_h, fill="#9ca3af")
+            for tick in range(6):
+                ratio = tick / 5
+                x = left + ratio * plot_w
+                y = top + ratio * plot_h
+                x_value = min_x + ratio * (max_x - min_x)
+                y_value = max_y - ratio * (max_y - min_y)
+                plot_canvas.create_line(x, top + plot_h, x, top + plot_h + 4, fill="#9ca3af")
+                plot_canvas.create_text(x, top + plot_h + 18, text=f"{x_value:.3g}", fill=MUTED, font=("Microsoft YaHei UI", 8))
+                plot_canvas.create_line(left - 4, y, left, y, fill="#9ca3af")
+                plot_canvas.create_text(left - 8, y, text=f"{y_value:.3g}", fill=MUTED, font=("Microsoft YaHei UI", 8), anchor="e")
+
+            for series_index, (name, points) in enumerate(y_series):
+                color = colors[series_index % len(colors)]
+                flat_points: list[float] = []
+                for x_value, y_value in points:
+                    flat_points.extend([px(x_value), py(y_value)])
+                if len(flat_points) >= 4:
+                    plot_canvas.create_line(*flat_points, fill=color, width=2)
+                legend_y = top + 18 * series_index
+                legend_x = left + 10
+                plot_canvas.create_line(legend_x, legend_y, legend_x + 24, legend_y, fill=color, width=3)
+                plot_canvas.create_text(legend_x + 30, legend_y, text=name, fill=TEXT, anchor="w", font=("Microsoft YaHei UI", 9))
+
+            plot_canvas.create_text(left + plot_w / 2, height - 18, text=column_names[x_index], fill=TEXT, font=("Microsoft YaHei UI", 9))
+
+        sheet_combo.bind("<<ComboboxSelected>>", lambda _event: load_current_sheet())
+        plot_canvas.bind("<Configure>", lambda _event: draw_plot())
+        load_current_sheet()
+        plot_window.focus_set()
 
     def write_workbook(self, output_path: Path, selected_columns: list[SelectedColumn] | list[ExportColumn]) -> None:
         export_columns: list[ExportColumn] = []
